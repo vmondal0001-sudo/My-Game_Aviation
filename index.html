@@ -165,7 +165,7 @@ details.ctl[open] summary::before{content:"\2212  "}
  <div id="mapWrap" class="panel"><canvas id="mapCv" width="180" height="180"></canvas></div>
  <div id="bigMap" class="panel"><div class="bmBar"><b>MAP</b><span id="bmInfo"></span><button id="bmMinus" title="zoom out">&minus;</button><button id="bmPlus" title="zoom in">+</button><button id="bmCen">CENTER</button><button id="bmX">CLOSE</button></div><canvas id="bigCv" width="800" height="800"></canvas></div>
  <div id="msg"></div>
- <div id="hint">W/S throttle &middot; Arrows pitch/roll &middot; A/D rudder &middot; Space brakes &middot; G gear &middot; F/V flaps &middot; C camera (J / K wing &middot; L gear views) &middot; Tab big map &middot; Esc menu / switch aircraft &middot; H help &middot; F3 stats</div>
+ <div id="hint">W/S throttle &middot; Arrows pitch/roll &middot; A/D rudder &middot; Space brakes &middot; G gear &middot; F/V flaps &middot; C camera (J / K wing &middot; L gear views) &middot; Tab big map &middot; Q radio (ATC) &middot; Esc menu / switch aircraft &middot; H help &middot; F3 stats</div>
 </div>
 
 <div id="mus" class="off"><div class="mp">
@@ -182,6 +182,7 @@ details.ctl[open] summary::before{content:"\2212  "}
   <div class="msec"><span class="mlab">START</span>
    <div class="modes" id="modes">
     <button class="mode on" data-mode="runway"><b>ON THE RUNWAY</b><i>Lined up on the threshold, engines idling, ready for takeoff.</i></button>
+    <button class="mode" data-mode="gate"><b>AT THE GATE</b><i>Parked nose-in at a terminal stand &mdash; request pushback on the radio, the tug pushes you back, then taxi out.</i></button>
     <button class="mode" data-mode="approach"><b>FINAL APPROACH</b><i>2.7 NM out on the 3&deg; glideslope &mdash; gear down, flaps 30, ready to land.</i></button>
    </div>
    <div class="modes" id="rwy" style="margin-top:8px">
@@ -213,6 +214,8 @@ details.ctl[open] summary::before{content:"\2212  "}
    <b>T</b><span>day / night</span>
    <b>J &middot; K</b><span>left wing view &middot; right wing view</span>
    <b>Tab</b><span>big map: expand / close the minimap (or click it) &middot; wheel zoom &middot; drag pan</span>
+   <b>Q</b><span>radio / ATC: request pushback, taxi, takeoff and landing clearance &middot; 1-9 pick &middot; voice, chatter and callsign labels are in the same menu</span>
+   <b>B</b><span>parking brake &middot; at the gate: release it once the tug is connected to start the pushback, set it again to pause</span>
    <b>L</b><span>gear view: nose gear &middot; left main &middot; right main (press again to switch)</span>
    <b>Drag &middot; , . &middot; - =</b><span>wing view: look around &middot; zoom</span>
    <b>[ &middot; ]</b><span>cockpit: lower / raise the seat (eye height, remembered)</span>
@@ -2340,6 +2343,534 @@ function buildA330(o){
   G.userData.rig=rig;return rig;
 }
 
+/* ============ 12. ATC: airline callsigns, radio feed (tower / ground / approach), clearance requests, callsign labels ============ */
+const ATC=(()=>{
+  const FREQ={TWR:'118.75',GND:'121.70',APP:'124.90',DEP:'125.55'};
+  const NAME={TWR:'TOWER',GND:'GROUND',APP:'APPROACH',DEP:'DEPARTURE',CREW:'GROUND CREW'};
+  const COL={TWR:'#7fd8ff',GND:'#8fe3a0',APP:'#ffd27a',DEP:'#ffb7a0',CREW:'#ffb86b'};
+  // one airline per livery (the A340 and 737 models carry no real livery, so they fly for two made-up carriers)
+  const AIRL={
+    EMIRATES:{tele:'Emirates',col:'#e4413a',max:999},
+    ETIHAD:{tele:'Etihad',col:'#c8a46a',max:999},
+    KLM:{tele:'KLM',col:'#2db4ee',max:1999},
+    LUFTHANSA:{tele:'Lufthansa',col:'#ffcb1f',alpha:true},
+    DELTA:{tele:'Delta',col:'#d2354c',max:2999},
+    DESERT:{tele:'Desert Air',col:'#d9a860',max:899},
+    FALCON:{tele:'Falcon',col:'#4f78c8',max:699}};
+  const KIND_AL={b777:'EMIRATES',a380:'ETIHAD',b787:'KLM',a350:'LUFTHANSA',a330:'DELTA',a340:'DESERT',m738:'FALCON'};
+  const DW=['zero','one','two','three','four','five','six','seven','eight','niner'];
+  const PH={A:'alpha',B:'bravo',C:'charlie',D:'delta',E:'echo',F:'foxtrot',G:'golf',H:'hotel',J:'juliet',K:'kilo',L:'lima',M:'mike',N:'november',P:'papa',R:'romeo',S:'sierra',T:'tango',U:'uniform',V:'victor',W:'whiskey',X:'xray',Y:'yankee',Z:'zulu'};
+  const LET='ABCDEFGHJKLMNPRSTUVWXYZ';
+  const P={cs:null,flew:false,clr:null,wait:null,dep:false,vac:false,apr:false,emerg:false,landedT:-99,chk:0,atis:null};
+  const S={T:0,chk:0,lines:[],q:[],lastTx:-9,labels:true,chatter:true,voice:false,menuOpen:false,menuT:0,lblT:0,lblEls:[],tx:new Map()};
+  try{S.voice=localStorage.getItem('dwf_atcvoice')==='1';S.labels=localStorage.getItem('dwf_atclbl')!=='0';S.chatter=localStorage.getItem('dwf_atcchat')!=='0';}catch(e){}
+  const save=(k,v)=>{try{localStorage.setItem(k,v);}catch(e){}};
+
+  /* ---------- callsigns ---------- */
+  const rnd=n=>Math.floor(Math.random()*n);
+  function spellNum(num){return String(num).split('').map(ch=>/\d/.test(ch)?DW[+ch]:(PH[ch]||ch)).join(' ');}
+  const aiList=()=>{try{return AI.list;}catch(e){return[];}};   // AI is declared further down the file: reading it before then is a TDZ error
+  function callsign(kind){
+    const key=KIND_AL[kind]||'DESERT',al=AIRL[key];let num,id,tries=0;
+    do{
+      num=al.alpha?(1+rnd(9))+LET[rnd(LET.length)]+LET[rnd(LET.length)]:String(1+rnd(al.max));
+      id=key.slice(0,3)+num;
+    }while(tries++<30&&(aiList().some(a=>a.cs&&a.cs.num===num&&a.cs.al===key)||(P.cs&&P.cs.al===key&&P.cs.num===num)));
+    return{al:key,tele:al.tele,num,col:al.col,heavy:kind!=='m738',id:({EMIRATES:'UAE',ETIHAD:'ETD',KLM:'KLM',LUFTHANSA:'DLH',DELTA:'DAL',DESERT:'DSA',FALCON:'FLC'})[key]+num,pitch:0.82+Math.random()*0.5,rate:1.0+Math.random()*0.16};
+  }
+  const dn=cs=>cs.tele+' '+cs.num+(cs.heavy?' Heavy':'');           // as written in the feed
+  const sn=cs=>cs.tele+' '+spellNum(cs.num)+(cs.heavy?' heavy':'');  // as spoken
+  const rwName=side=>side?'36R':'36L';
+  const rwOfX=x=>x<R2X/2?0:1;
+  function wind(){
+    const from=((Math.round((Math.atan2(WIND.x,-WIND.z)*180/Math.PI+180+360)%360/10)*10)||360),kt=Math.max(1,Math.round(Math.hypot(WIND.x,WIND.z)*1.944));
+    return 'wind '+String(from).padStart(3,'0')+' at '+kt;
+  }
+
+  /* ---------- DOM ---------- */
+  const css=document.createElement('style');css.textContent=`
+  #atcFeed{position:fixed;left:12px;top:158px;width:min(370px,44vw);z-index:5;pointer-events:none;display:none;flex-direction:column;gap:3px;font:11px/1.35 ui-monospace,Menlo,Consolas,monospace;color:#fff}
+  .atcL{background:rgba(10,14,20,.58);border-left:3px solid var(--c,#fff);padding:3px 8px;border-radius:3px;text-shadow:0 1px 4px rgba(0,0,0,.75);transition:opacity .9s;opacity:1}
+  .atcL.out{opacity:0}
+  .atcL b{color:var(--c,#fff);letter-spacing:.12em;font-size:10px;margin-right:7px;font-weight:700}
+  .atcL.you{background:rgba(40,34,10,.6)}
+  #atcMenu{position:fixed;left:50%;bottom:138px;transform:translateX(-50%);z-index:7;display:none;min-width:min(360px,90vw);padding:9px 12px;font:12px/1.4 system-ui,sans-serif;color:#fff;background:rgba(10,14,20,.86);border:1px solid var(--line);border-radius:8px;pointer-events:auto}
+  #atcMenu .hd{display:flex;justify-content:space-between;gap:12px;font-size:10px;letter-spacing:.18em;opacity:.85;margin-bottom:6px}
+  #atcMenu button{display:flex;gap:9px;align-items:center;width:100%;text-align:left;font:inherit;color:#fff;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.14);border-radius:6px;padding:5px 9px;margin-top:4px;cursor:pointer}
+  #atcMenu button:hover{background:rgba(255,255,255,.2)}
+  #atcMenu button i{font-style:normal;font-weight:700;min-width:16px;color:#ffd27a}
+  #atcMenu button em{margin-left:auto;font-style:normal;opacity:.7;font-size:10px;letter-spacing:.12em}
+  #atcMenu .ft{margin-top:7px;font-size:10px;opacity:.6}
+  #acLbls{position:fixed;inset:0;z-index:4;pointer-events:none;overflow:hidden;display:none}
+  .acl{position:absolute;left:0;top:0;white-space:nowrap;font:600 10px/1 system-ui,sans-serif;letter-spacing:.04em;color:#fff;background:rgba(10,14,20,.5);border:1px solid var(--c,#fff);border-radius:9px;padding:2px 7px 2px 6px;text-shadow:0 1px 3px rgba(0,0,0,.8);will-change:transform;display:none}
+  .acl i{display:inline-block;width:6px;height:6px;border-radius:50%;margin-right:5px;background:var(--c,#fff);vertical-align:1px}
+  .acl small{opacity:.65;font-weight:500;margin-left:6px;font-size:9px}
+  .acl.tx{background:rgba(255,226,122,.3);box-shadow:0 0 8px rgba(255,226,122,.7)}`;
+  document.head.appendChild(css);
+  const feed=document.createElement('div');feed.id='atcFeed';document.body.appendChild(feed);
+  const menu=document.createElement('div');menu.id='atcMenu';document.body.appendChild(menu);
+  const lbl=document.createElement('div');lbl.id='acLbls';document.body.appendChild(lbl);
+  for(let i=0;i<8;i++){const d=document.createElement('div');d.className='acl';lbl.appendChild(d);S.lblEls.push(d);}
+  {const ch=document.getElementById('chips');if(ch){const b=document.createElement('button');b.id='radioChip';b.textContent='RADIO · Q';b.addEventListener('click',()=>ATC.toggleMenu());ch.appendChild(b);}}
+
+  /* ---------- radio: speech + squelch ---------- */
+  let voices=null;
+  function pickVoice(){
+    if(!('speechSynthesis' in window))return null;
+    if(!voices||!voices.length)voices=speechSynthesis.getVoices();
+    if(!voices||!voices.length)return null;
+    const en=voices.filter(v=>/^en[-_]/i.test(v.lang));
+    return en.find(v=>/google|microsoft|natural|samantha|daniel/i.test(v.name))||en[0]||null;
+  }
+  if('speechSynthesis' in window)try{speechSynthesis.addEventListener('voiceschanged',()=>{voices=speechSynthesis.getVoices();});}catch(e){}
+  function squelch(){
+    const c=(typeof AUD!=='undefined')&&AUD.ctx;if(!c||AUD.muted||c.state!=='running')return;
+    try{const n=(c.sampleRate*0.06)|0,b=c.createBuffer(1,n,c.sampleRate),d=b.getChannelData(0);for(let i=0;i<n;i++)d[i]=(Math.random()*2-1)*(1-i/n);
+      const s=c.createBufferSource();s.buffer=b;const f=c.createBiquadFilter();f.type='bandpass';f.frequency.value=1900;f.Q.value=0.8;const g=c.createGain();g.gain.value=0.07;s.connect(f);f.connect(g);g.connect(c.destination);s.start();}catch(e){}
+  }
+  function spoken(text,cs){
+    let s=text;if(cs)s=s.split(dn(cs)).join(sn(cs));
+    s=s.replace(/\b36([LR])\b/g,(m,l)=>'three six '+(l==='L'?'left':'right'));
+    s=s.replace(/\d+(?:\.\d+)?/g,m=>' '+[...m].map(ch=>ch==='.'?'decimal':DW[+ch]).join(' ')+' ');
+    return s.replace(/\s+/g,' ').trim();
+  }
+  function speak(from,cs,text,prio){
+    if(!S.voice||!('speechSynthesis' in window)||(typeof AUD!=='undefined'&&AUD.muted))return;
+    if(prio<1&&speechSynthesis.speaking&&speechSynthesis.pending)return;   // do not build up a backlog of background chatter
+    try{
+      const u=new SpeechSynthesisUtterance(spoken(from==='PIL'&&cs?text+', '+dn(cs):text,cs));u.lang='en-US';u.volume=0.9;
+      u.pitch=from==='CREW'?1.2:from==='TWR'?0.8:from==='GND'?0.95:from==='APP'?0.88:from==='DEP'?0.9:from==='YOU'?1.05:(cs?cs.pitch:1);
+      u.rate=from==='PIL'&&cs?cs.rate:1.08;const v=pickVoice();if(v)u.voice=v;speechSynthesis.speak(u);
+    }catch(e){}
+  }
+
+  /* ---------- feed ---------- */
+  const MAXL=4;
+  function addLine(from,cs,text,prio){
+    const el=document.createElement('div');el.className='atcL'+(from==='YOU'?' you':'');
+    const col=from==='YOU'?'#ffe27a':from==='PIL'?cs.col:COL[from];el.style.setProperty('--c',col);
+    const b=document.createElement('b');b.textContent=from==='PIL'?cs.tele+' '+cs.num:from==='YOU'?'YOU':NAME[from];
+    el.appendChild(b);el.appendChild(document.createTextNode(text));feed.appendChild(el);
+    S.lines.push({el,born:S.T,life:prio>=1?24:15});
+    while(S.lines.length>MAXL){const o=S.lines.shift();o.el.remove();}
+    squelch();speak(from,cs,text,prio);
+  }
+  // queue a transmission: it goes out after `delay` seconds, never closer than ~2 s to the previous one (background chatter that is stale by then is dropped)
+  function say(delay,from,cs,text,prio,ai){S.q.push({t:S.T+delay,from,cs,text,prio:prio||0,ai});S.q.sort((a,b)=>a.t-b.t);}
+  function pump(){
+    while(S.q.length&&S.q[0].t<=S.T){
+      const m=S.q[0];
+      if(m.prio<1&&(!S.chatter||S.T-m.t>6)){S.q.shift();continue;}
+      if(S.T-S.lastTx<(m.prio>=1?1.3:2.2))break;
+      S.q.shift();S.lastTx=S.T;addLine(m.from,m.cs,m.text,m.prio);
+      if(m.ai){m.ai.txT=S.T;}
+    }
+    if(S.q.length>10)S.q=S.q.filter(m=>m.prio>=1||m.t>S.T-2).slice(-10);
+  }
+
+  /* ---------- AI traffic: calls follow the aircraft's phase ---------- */
+  function aiEvents(a){
+    if(!a.cs)a.cs=callsign(a.kind);
+    let s=a._atc;const cs=a.cs,rw=rwName(a.side),d=dn(cs);
+    const maybe=()=>Math.random()<0.4;
+    if(!s){
+      s=a._atc={ph:a.phase,twr:false,dep:false};
+      if(a.phase==='final'){
+        const t=Math.random()*3;
+        say(t,'PIL',cs,'Dubai Approach, with you, inbound runway '+rw+'.',0,a);
+        say(t+2.4,'APP',cs,d+', Dubai Approach, radar contact, runway '+rw+', report established.',0);
+      }
+      return;
+    }
+    if(a.phase==='final'&&!s.twr&&a.z<6200){s.twr=true;say(0.5,'TWR',cs,d+', Dubai Tower, '+wind()+', runway '+rw+', cleared to land.',0);if(maybe())say(2.8,'PIL',cs,'Cleared to land '+rw+'.',0,a);}
+    if(a.phase==='climb'&&!s.dep&&a.h>180){s.dep=true;say(0.5,'TWR',cs,d+', contact Departure '+FREQ.DEP+', good day.',0);if(maybe())say(2.8,'PIL',cs,'Departure '+FREQ.DEP+', good day.',0,a);}
+    if(a.phase===s.ph)return;
+    const old=s.ph;s.ph=a.phase;
+    switch(a.phase){
+      case'ga':say(0.2,'TWR',cs,d+', go around, I say again, go around.',0);say(2.2,'PIL',cs,'Going around.',0,a);break;
+      case'taxi':if(old==='roll'){say(0.8,'TWR',cs,d+', vacate '+(a.side?'left':'right')+', contact Ground '+FREQ.GND+'.',0);if(maybe())say(3.2,'PIL',cs,'Ground '+FREQ.GND+'.',0,a);}break;
+      case'push':say(0.3,'PIL',cs,'Dubai Ground, request pushback and start-up.',0,a);say(2.6,'GND',cs,d+', pushback approved, start-up at your discretion.',0);break;
+      case'dtaxi':say(0.6,'GND',cs,d+', taxi to holding point runway '+rw+' via Alpha.',0);if(maybe())say(3.0,'PIL',cs,'Taxi to holding point '+rw+'.',0,a);break;
+      case'hold':say(0.5,'PIL',cs,'Dubai Tower, holding short '+rw+', ready for departure.',0,a);break;
+      case'lineup':say(0.8,'TWR',cs,d+', runway '+rw+', line up and wait.',0);break;
+      case'tkoff':say(0.4,'TWR',cs,d+', '+wind()+', runway '+rw+', cleared for takeoff.',0);if(maybe())say(2.8,'PIL',cs,'Cleared for takeoff '+rw+'.',0,a);break;
+    }
+  }
+
+  /* ---------- player ---------- */
+  function setPlayer(id){P.cs=callsign(id);P.cs.player=true;reset(true);}
+  function reset(keepFeed){
+    P.flew=false;P.clr=null;P.wait=null;P.dep=false;P.vac=false;P.apr=false;P.emerg=false;S.chk=0;
+    S.q=S.q.filter(m=>m.cs&&!m.cs.player);
+    if(!keepFeed){for(const l of S.lines)l.el.remove();S.lines=[];}
+    closeMenu();
+  }
+  const pState=()=>PL.crashed?'crashed':!PL.onGround?'air':((Math.abs(PL.pos.x)<45||Math.abs(PL.pos.x-R2X)<45)&&Math.abs(PL.pos.z)<2060?'rwy':'gnd');
+  const pRw=()=>rwOfX(PL.pos.x);
+  // traffic that makes the runway unusable for a departure / a landing
+  function depConflict(side){
+    for(const a of AI.list){if(a.side!==side)continue;const p=a.phase;
+      if(p==='roll'||p==='lineup'||p==='tkoff'||p==='ga'||(p==='climb'&&a.h<80))return a;
+      if(p==='final'&&a.z<4200)return a;}
+    return null;
+  }
+  function landConflict(side){
+    for(const a of AI.list){if(a.side!==side)continue;const p=a.phase;
+      if(p==='roll'||p==='lineup'||p==='tkoff'||(p==='ga'&&a.h<60)||(p==='climb'&&a.h<60))return{a,why:'runway'};
+      if(p==='final'&&a.z<PL.pos.z-150&&PL.pos.z-a.z<2800)return{a,why:'final'};}
+    return null;
+  }
+  const pcs=()=>P.cs;
+  function you(delay,text){say(delay,'YOU',P.cs,text,1);}
+  function reply(delay,from,text){say(delay,from,P.cs,P.cs?dn(P.cs)+', '+text:text,1);}
+  function readback(delay,text){you(delay,text+', '+dn(P.cs)+'.');}
+  function weatherLine(){
+    if(!P.atis)P.atis={t:31+rnd(8),q:1008+rnd(9)};
+    const night=typeof TOD!=='undefined'&&TOD.k>=0.5;
+    return 'Dubai information Bravo, '+wind()+', visibility 10 kilometres, temperature '+(night?P.atis.t-7:P.atis.t)+', QNH '+P.atis.q+', runways 36 left and 36 right in use.';
+  }
+  function reqLanding(){
+    const rw=pRw(),r=rwName(rw);
+    you(0,'Dubai Tower, '+dn(P.cs)+', request landing, runway '+r+'.');
+    const c=landConflict(rw);
+    if(c){
+      const n=AI.list.filter(a=>a.side===rw&&a.phase==='final'&&a.z<PL.pos.z).length+1;
+      P.wait='land';
+      reply(1.6,'TWR','runway '+r+', continue approach, '+(c.why==='runway'?'traffic on the runway':'number '+Math.max(2,n)+', traffic ahead on final')+', expect landing clearance.');
+      readback(3.4,'Continue approach, runway '+r);
+    }else{P.wait=null;P.clr='land';reply(1.6,'TWR',wind()+', runway '+r+', cleared to land.');readback(3.4,'Cleared to land runway '+r);}
+  }
+  function reqTakeoff(){
+    const st=pState(),rw=pRw(),r=rwName(rw);
+    you(0,'Dubai Tower, '+dn(P.cs)+', ready for departure, runway '+r+'.');
+    if(st==='gnd'){P.clr='lineup';reply(1.6,'TWR','runway '+r+', line up and wait.');readback(3.4,'Line up and wait, runway '+r);return;}
+    const c=depConflict(rw);
+    if(c){P.wait='dep';reply(1.6,'TWR','hold position, traffic '+(c.phase==='final'?'on final':'on the runway')+'.');readback(3.2,'Holding position');}
+    else{P.wait=null;P.clr='tkoff';reply(1.6,'TWR',wind()+', runway '+r+', cleared for takeoff.');readback(3.4,'Cleared for takeoff runway '+r);}
+  }
+  function reqTaxi(o){
+    o=typeof o==='number'?o:0;
+    const rw=pState()==='gnd'&&PL.pos.x>R2X/2?1:pRw(),r=rwName(rw);
+    you(o,'Dubai Ground, '+dn(P.cs)+', request taxi.');
+    if(pState()==='rwy'){reply(o+1.6,'GND','you are on runway '+r+', contact Tower '+FREQ.TWR+'.');return;}
+    P.clr='taxi';reply(o+1.6,'GND','taxi to holding point runway '+r+' via Alpha, hold short.');readback(o+3.4,'Taxi to holding point runway '+r+' via Alpha');
+  }
+  function reqPush(){
+    you(0,'Dubai Ground, '+dn(P.cs)+', request pushback and start-up.');
+    reply(1.6,'GND','pushback approved, start-up at your discretion.');readback(3.2,'Pushback approved');
+  }
+  function reqGate(){
+    you(0,'Dubai Ground, '+dn(P.cs)+', request taxi to the terminal.');
+    reply(1.6,'GND','taxi to the terminal via the parallel taxiway, welcome to Dubai.');readback(3.4,'Taxi to the terminal');
+  }
+  function reqWeather(){you(0,'Dubai, '+dn(P.cs)+', request weather.');reply(1.6,'TWR',weatherLine());}
+  function reqEmergency(){
+    const rw=pRw(),r=rwName(rw);
+    you(0,'Mayday, mayday, mayday, Dubai Tower, '+dn(P.cs)+', declaring an emergency.');
+    reply(1.6,'TWR','roger mayday, runway '+r+' is yours, all traffic is being sent around, fire service standing by.');
+    P.emerg=true;P.clr='land';P.wait=null;
+    for(const a of AI.list)if(a.side===rw&&a.phase==='final'){a.phase='ga';a.ga=0;a.flare=false;}
+  }
+  function options(){
+    const st=pState(),o=[];
+    if(st==='air'){o.push(['Request landing clearance',reqLanding,'TOWER'],['Declare emergency (MAYDAY)',reqEmergency,'TOWER'],['Weather (ATIS)',reqWeather,'TOWER']);}
+    else if(st==='rwy'){o.push(['Request takeoff clearance',reqTakeoff,'TOWER'],['Request taxi off the runway',reqTaxi,'GROUND'],['Request taxi to the terminal',reqGate,'GROUND'],['Weather (ATIS)',reqWeather,'TOWER']);}
+    else if(st==='gnd'&&PB.menu()){for(const x of PB.menu())o.push(x);o.push(['Weather (ATIS)',reqWeather,'TOWER']);}
+    else if(st==='gnd'){o.push(['Request pushback / start-up',reqPush,'GROUND'],['Request taxi to the runway',reqTaxi,'GROUND'],['Ready for departure — line up',reqTakeoff,'TOWER'],['Request taxi to the terminal',reqGate,'GROUND'],['Weather (ATIS)',reqWeather,'TOWER']);}
+    o.push(['Voice: '+(S.voice?'ON':'OFF'),()=>{S.voice=!S.voice;save('dwf_atcvoice',S.voice?'1':'0');if(!S.voice&&'speechSynthesis' in window)speechSynthesis.cancel();showMsg('ATC VOICE '+(S.voice?'ON':'OFF'),1300);if(S.voice&&!('speechSynthesis' in window))showMsg('NO SPEECH SUPPORT IN THIS BROWSER',2200);},'']);
+    o.push(['Background radio chatter: '+(S.chatter?'ON':'OFF'),()=>{S.chatter=!S.chatter;save('dwf_atcchat',S.chatter?'1':'0');showMsg('RADIO CHATTER '+(S.chatter?'ON':'OFF'),1300);},'']);
+    o.push(['Callsign labels: '+(S.labels?'ON':'OFF'),()=>{S.labels=!S.labels;save('dwf_atclbl',S.labels?'1':'0');showMsg('CALLSIGN LABELS '+(S.labels?'ON':'OFF'),1300);},'']);
+    return o;
+  }
+  let curOpts=[];
+  function renderMenu(){
+    curOpts=options();menu.textContent='';
+    const hd=document.createElement('div');hd.className='hd';
+    const st=pState();hd.innerHTML='<span>RADIO</span><span></span>';hd.lastChild.textContent=dn(P.cs)+' · '+(st==='air'?'AIRBORNE':st==='rwy'?'ON RUNWAY':st==='gnd'?'ON GROUND':'');menu.appendChild(hd);
+    curOpts.forEach((op,i)=>{const b=document.createElement('button');const k=document.createElement('i');k.textContent=i+1;b.appendChild(k);b.appendChild(document.createTextNode(op[0]));if(op[2]){const e=document.createElement('em');e.textContent=op[2];b.appendChild(e);}
+      b.addEventListener('click',e=>{e.stopPropagation();choose(i+1);});menu.appendChild(b);});
+    const ft=document.createElement('div');ft.className='ft';ft.textContent='Press a number · Q or Esc to close';menu.appendChild(ft);
+  }
+  function openMenu(){if(!started||paused||PL.crashed)return;S.menuOpen=true;S.menuT=0;renderMenu();menu.style.display='block';}
+  function closeMenu(){S.menuOpen=false;menu.style.display='none';}
+  function toggleMenu(){S.menuOpen?closeMenu():openMenu();}
+  function choose(n){
+    const op=curOpts[n-1];if(!op)return;
+    const settings=op[2]==='';op[1]();
+    if(settings)renderMenu();else closeMenu();
+  }
+  // things the controller says on their own: handoffs, vacate instruction, approach contact, delayed clearances
+  function autoPlayer(){
+    if(!P.cs)return;
+    const st=pState();
+    if(st==='air'&&PL.agl>25){P.flew=true;P.vac=false;}
+    if(st==='air'&&!P.apr&&PL.pos.z>3200&&PL.agl>150){
+      P.apr=true;const r=rwName(pRw());reply(1.5,'APP','Dubai Approach, radar contact, expect runway '+r+', report established.');
+    }
+    if(P.clr==='tkoff'&&st==='air'&&PL.agl>130&&!P.dep){P.dep=true;P.clr=null;reply(0.5,'TWR','contact Departure '+FREQ.DEP+', good day.');readback(2.4,'Departure '+FREQ.DEP+', good day');}
+    if(P.wait==='dep'&&st==='rwy'&&!depConflict(pRw())){P.wait=null;P.clr='tkoff';reply(0.6,'TWR',wind()+', runway '+rwName(pRw())+', cleared for takeoff.');readback(2.4,'Cleared for takeoff runway '+rwName(pRw()));}
+    if(P.wait==='land'&&st==='air'&&!landConflict(pRw())){P.wait=null;P.clr='land';reply(0.6,'TWR',wind()+', runway '+rwName(pRw())+', cleared to land.');readback(2.4,'Cleared to land runway '+rwName(pRw()));}
+    if(P.wait&&st!=='air'&&P.wait==='land')P.wait=null;
+    if(P.flew&&(st==='rwy'||st==='gnd')&&!P.vac&&PL.gs<32){P.vac=true;P.flew=false;P.clr=null;P.apr=false;P.dep=false;reply(1.2,'TWR','vacate the runway when able, contact Ground '+FREQ.GND+'.');readback(3.2,'Ground '+FREQ.GND);}
+  }
+
+  /* ---------- labels above the other aircraft ---------- */
+  const _v=new THREE.Vector3();
+  function labels(cam){
+    const W=window.innerWidth,H=window.innerHeight,list=[];
+    for(const a of AI.list){
+      if(!a.cs||!a.rig.group.visible)continue;const g=a.rig.group.position;
+      const dx=g.x-cam.position.x,dy=g.y-cam.position.y,dz=g.z-cam.position.z,d2=dx*dx+dy*dy+dz*dz;
+      if(d2>7000*7000)continue;
+      _v.set(g.x,g.y+15,g.z).project(cam);
+      if(_v.z>1||_v.x<-1.05||_v.x>1.05||_v.y<-1.05||_v.y>1.05)continue;
+      list.push({a,d2,x:(_v.x*0.5+0.5)*W,y:(-_v.y*0.5+0.5)*H});
+    }
+    list.sort((p,q)=>p.d2-q.d2);
+    for(let i=0;i<S.lblEls.length;i++){
+      const el=S.lblEls[i],it=list[i];
+      if(!it){if(el.style.display!=='none')el.style.display='none';continue;}
+      const a=it.a,cs=a.cs;
+      if(el._id!==cs.id){el._id=cs.id;el.style.setProperty('--c',cs.col);el.textContent='';const dot=document.createElement('i');el.appendChild(dot);el.appendChild(document.createTextNode(cs.tele+' '+cs.num));const sm=document.createElement('small');el.appendChild(sm);el._sm=sm;}
+      const km=Math.sqrt(it.d2)/1000;const t=km<1?Math.round(km*10)*100+' m':km.toFixed(1)+' km';if(el._d!==t){el._d=t;el._sm.textContent=t;}
+      const tx=a.txT!==undefined&&S.T-a.txT<2.6;if(el._tx!==tx){el._tx=tx;el.classList.toggle('tx',tx);}
+      el.style.display='block';el.style.transform='translate3d('+Math.round(it.x)+'px,'+Math.round(it.y)+'px,0) translate(-50%,-100%)';
+    }
+  }
+
+  /* ---------- per-frame ---------- */
+  function frame(dt,active,cam){
+    const vis=active&&!PL.crashed;
+    const fd=vis?'flex':'none';if(feed.style.display!==fd)feed.style.display=fd;
+    const ld=vis&&S.labels&&!(typeof MAPX!=='undefined'&&MAPX.open)?'block':'none';if(lbl.style.display!==ld)lbl.style.display=ld;
+    if(!active){if(S.menuOpen)closeMenu();return;}
+    S.T+=dt;
+    for(const a of AI.list)aiEvents(a);
+    if((S.chk+=dt)>0.5){S.chk=0;autoPlayer();}
+    pump();
+    for(let i=S.lines.length-1;i>=0;i--){const l=S.lines[i],age=S.T-l.born;
+      if(age>l.life+1){l.el.remove();S.lines.splice(i,1);}else if(age>l.life)l.el.classList.add('out');}
+    if(S.menuOpen&&(S.menuT+=dt)>0.6){S.menuT=0;renderMenu();}
+    if(ld==='block'&&(S.lblT+=dt)>0.066){S.lblT=0;labels(cam);}
+  }
+  return{dbg:{pState,landConflict,depConflict,autoPlayer},P,S,callsign,dn,say,you,reply,readback,reqTaxi,frame,setPlayer,reset,toggleMenu,closeMenu,choose,get menuOpen(){return S.menuOpen;},FREQ};
+})();
+/* ============ 12b. GATE START + PUSHBACK: the player parks nose-in at a terminal stand, a tug drives up, connects and pushes the aircraft tail-first
+   along the same route the AI traffic uses (tail first, nose swings round to face south on the parallel taxiway), then disconnects and drives off ============ */
+const PB=(()=>{
+  const S={st:'none',k:2,side:0,m:1,spot:null,xs:0,zs:0,hd:0,route:null,dep:null,s:0,kk:0,v:0,yaw:0,blocked:false,held:false,
+    A:{x:0,z:0},S0:{x:0,z:0},B1:{x:0,z:0},B2:{x:0,z:0},ta:0,T:{x:0,z:0},thd:0,tph:'',tt:0,tdist:0,rot:0,rotTot:0,rotSgn:1,cleared:false,msgT:-9,t:0,cancelled:false};
+  const VMAX=3.2,LB=4.4,LTOT=LB+2.7,Y=new THREE.Vector3(0,1,0),_f=new THREE.Vector3();
+  let tug=null,bcn=null,wheels=[],tagEl=null,tagTxt='';
+  const wrap=a=>a-Math.PI*2*Math.round(a/(Math.PI*2));
+  const ease=t=>t*t*(3-2*t);
+
+  /* ---------- the tug (low-profile airport pushback tractor, front = -z, group origin on the ground under its centre) ---------- */
+  function mergeBoxes(list){                    // one geometry from many boxes [w,h,d,x,y,z]: the whole tug is ~10 draw calls
+    const pos=[],nor=[],idx=[];let base=0;
+    for(const [w,h,d,x,y,z] of list){
+      const g=new THREE.BoxGeometry(w,h,d);g.translate(x,y,z);
+      const p=g.attributes.position.array,n=g.attributes.normal.array,ix=g.index.array;
+      for(let i=0;i<p.length;i++){pos.push(p[i]);nor.push(n[i]);}
+      for(let i=0;i<ix.length;i++)idx.push(ix[i]+base);
+      base+=p.length/3;g.dispose();
+    }
+    const m=new THREE.BufferGeometry();m.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));m.setAttribute('normal',new THREE.Float32BufferAttribute(nor,3));m.setIndex(idx);m.computeBoundingSphere();return m;
+  }
+  function buildTug(){
+    const g=new THREE.Group(),M=(c,r,m)=>new THREE.MeshStandardMaterial({color:c,roughness:r,metalness:m});
+    const yel=M(0xf1b21c,0.5,0.15),dk=M(0x2a2e33,0.7,0.3),blk=M(0x0f0f10,0.95,0),gl=M(0x0d1a24,0.12,0.85),wht=M(0xe9e9e4,0.6,0.1),
+      lamp=new THREE.MeshBasicMaterial({color:0xfff0c0}),amb=new THREE.MeshBasicMaterial({color:0xff9a1a});
+    const add=(list,m,shadow)=>{const o=new THREE.Mesh(mergeBoxes(list),m);o.castShadow=!!shadow;g.add(o);return o;};
+    add([[2.4,0.5,5.0,0,0.75,0],[2.3,0.7,0.8,0,1.35,2.15],[0.6,0.3,0.5,0,0.55,-2.55],                      // chassis, rear counterweight, front hitch
+         [0.2,0.2,LB,0,0.55,-2.7-LB/2],[0.9,0.16,0.3,0,0.55,-2.7-LB]],dk,true);                              // towbar reaching forward to the nose-gear yoke
+    add([[2.3,0.8,2.3,0,1.4,-1.3],[2.3,1.5,2.0,0,1.75,0.85],[2.32,0.07,0.05,0,2.3,-0.16]],yel,true);       // bonnet, cab, hi-vis stripe
+    add([[2.34,0.7,2.04,0,2.0,0.85]],gl);                                                                     // glazing band
+    add([[2.5,0.12,2.25,0,2.56,0.85]],wht,true);                                                              // roof
+    add([[0.42,0.16,0.06,-0.8,1.2,-2.46],[0.42,0.16,0.06,0.8,1.2,-2.46]],lamp);                              // headlights
+    bcn=new THREE.Mesh(new THREE.SphereGeometry(0.15,8,6),amb);bcn.position.set(0,2.76,0.85);g.add(bcn);
+    const wg=new THREE.CylinderGeometry(0.52,0.52,0.5,14);wg.rotateZ(Math.PI/2);wheels=[];
+    for(const x of[-1.2,1.2])for(const z of[-1.55,1.55]){const w=new THREE.Mesh(wg,blk);w.position.set(x,0.52,z);g.add(w);wheels.push(w);}
+    g.visible=false;scene.add(g);tug=g;
+  }
+
+  /* ---------- HUD tag ---------- */
+  function tagInit(){
+    const css=document.createElement('style');css.textContent='#pbTag{position:fixed;left:50%;top:100px;transform:translateX(-50%);z-index:5;display:none;font:600 12px/1 system-ui,sans-serif;letter-spacing:.14em;color:#fff;background:rgba(10,14,20,.62);border:1px solid rgba(255,210,122,.55);border-radius:14px;padding:7px 16px;white-space:nowrap;pointer-events:none;text-shadow:0 1px 2px rgba(0,0,0,.6)}#pbTag b{color:#ffd27a;font-weight:700}';
+    document.head.appendChild(css);tagEl=document.createElement('div');tagEl.id='pbTag';document.body.appendChild(tagEl);
+  }
+  function setTag(show,html){
+    if(!tagEl)tagInit();
+    const d=show?'block':'none';if(tagEl.style.display!==d)tagEl.style.display=d;
+    if(show&&html!==tagTxt){tagTxt=html;tagEl.innerHTML=html;}
+  }
+
+  /* ---------- geometry helpers ---------- */
+  const cons0=()=>CUR.cons?CUR.cons():CUR.id==='b777'?EMI.cons:CUR.id==='a380'?A38.cons:K78.cons;
+  const fwdOf=hd=>[Math.sin(hd),-Math.cos(hd)];
+  function noseGear(o){_f.set(0,0,-1).applyQuaternion(PL.quat);const h=Math.hypot(_f.x,_f.z)||1;o.x=PL.pos.x+_f.x/h*(-AC.noseZ);o.z=PL.pos.z+_f.z/h*(-AC.noseZ);return o;}
+  const _N={x:0,z:0};
+  const gateName=()=>'STAND '+(501+S.k);
+
+  /* ---------- gate start ---------- */
+  function place(){
+    const P=PL,side=P.startRwy?1:0,k=side?1:2;            // east terminal: odd stands only (the AI parks on 0, 2, 4 there); west home terminal is free of traffic
+    const spot={side,row:0,gate:k,z:standZ(k)};
+    S.side=side;S.k=k;S.m=side?-1:1;S.spot=spot;S.zs=spot.z;
+    S.xs=aiSpotX(spot,{cons:{noseTip:[0,0,cons0().noseTip[2]-AC.mainZ]}});
+    S.dep=aiBuildDep(spot,S.xs);S.route=S.dep.push;
+    S.hd=S.m*Math.PI/2;S.s=0;S.kk=0;S.v=0;S.yaw=0;S.blocked=false;S.held=false;S.cancelled=false;S.cleared=false;
+    const gx=side?2*XM-S.xs:S.xs,f=fwdOf(S.hd);
+    P.pos.set(gx+f[0]*AC.mainZ,WORLD.PAV-AC.gearY,S.zs+f[1]*AC.mainZ);
+    P.quat.setFromAxisAngle(Y,-S.hd);P.heading=((S.hd/DEG)%360+360)%360;
+    P.parkBrake=true;P.thr=0;P.onGround=true;P.wasGround=true;
+    // tug geometry: waits ahead of the nose to one side, drives onto the towbar position
+    noseGear(_N);const r=[Math.cos(S.hd),Math.sin(S.hd)];
+    S.A.x=_N.x+f[0]*LTOT;S.A.z=_N.z+f[1]*LTOT;
+    S.S0.x=S.A.x+f[0]*14+r[0]*6;S.S0.z=S.A.z+f[1]*14+r[1]*6;
+    S.B1.x=S.S0.x-f[0]*6;S.B1.z=S.S0.z-f[1]*6;S.B2.x=S.A.x+f[0]*6;S.B2.z=S.A.z+f[1]*6;
+    for(let i=AI.list.length-1;i>=0;i--){const a=AI.list[i];if(a.h<5&&Math.hypot(a.x-gx,a.z-S.zs)<150)aiRemove(i);}   // nobody parked on or beside our stand
+    if(!tug)buildTug();
+    S.st='gate';S.ta=0;S.t=0;S.msgT=-9;S.tph='';tug.visible=true;tugBez(0);
+  }
+  const reserved=sp=>S.st!=='none'&&sp.side===S.side&&sp.row===0&&sp.gate>=0&&Math.abs(sp.gate-S.k)<=1;   // AI keeps off the stands beside ours while we are at the gate
+  function clear(){S.st='none';S.cancelled=false;if(tug)tug.visible=false;setTag(false,'');}
+
+  /* ---------- tug motion ---------- */
+  function tugApply(){tug.position.set(S.T.x,WORLD.PAV,S.T.z);tug.rotation.set(0,-S.thd,0);}
+  function tugBez(t){
+    const u=ease(t),a=1-u,P0=S.S0,P1=S.B1,P2=S.B2,P3=S.A;
+    S.T.x=a*a*a*P0.x+3*a*a*u*P1.x+3*a*u*u*P2.x+u*u*u*P3.x;S.T.z=a*a*a*P0.z+3*a*a*u*P1.z+3*a*u*u*P2.z+u*u*u*P3.z;
+    const dx=3*a*a*(P1.x-P0.x)+6*a*u*(P2.x-P1.x)+3*u*u*(P3.x-P2.x),dz=3*a*a*(P1.z-P0.z)+6*a*u*(P2.z-P1.z)+3*u*u*(P3.z-P2.z);
+    S.thd=Math.atan2(dx,-dz);tugApply();
+  }
+  function spinWheels(d){for(const w of wheels)w.rotation.x-=d/0.52;}
+  function tugChain(){                                         // rigid towbar: the tug stays LTOT from the nose gear, facing it
+    noseGear(_N);let dx=S.T.x-_N.x,dz=S.T.z-_N.z;const L=Math.hypot(dx,dz)||1,ox=S.T.x,oz=S.T.z;
+    S.T.x=_N.x+dx/L*LTOT;S.T.z=_N.z+dz/L*LTOT;S.thd=Math.atan2(-dx,dz);
+    const mv=Math.hypot(S.T.x-ox,S.T.z-oz);spinWheels(mv*(((S.T.x-ox)*Math.sin(S.thd)-(S.T.z-oz)*Math.cos(S.thd))>=0?1:-1));
+    tugApply();
+  }
+  function tugDrive(dt){                                       // after disconnecting: back off, swing out towards the apron side, drive away
+    const sinh=Math.sin(S.thd),cosh=Math.cos(S.thd);
+    if(S.tph==='wait'){if((S.tt+=dt)>1.2){S.tph='rev';S.tdist=0;}else{tugChain();return;}}
+    if(S.tph==='rev'){const v=1.7*dt;S.T.x-=sinh*v;S.T.z+=cosh*v;spinWheels(-v);if((S.tdist+=v)>=3.8){S.tph='turn';S.rot=0;
+      const aw=S.m*Math.PI/2,df=wrap(aw-S.thd);S.rotSgn=df>=0?1:-1;S.rotTot=Math.abs(df);}}
+    else if(S.tph==='turn'){const v=2.3*dt,dh=S.rotSgn*v/6;S.thd+=dh;S.rot+=Math.abs(dh);S.T.x+=Math.sin(S.thd)*v;S.T.z-=Math.cos(S.thd)*v;spinWheels(v);
+      if(S.rot>=S.rotTot){S.thd=S.m*Math.PI/2;S.tph='away';S.tdist=0;S.vv=2.3;}}
+    else if(S.tph==='away'){S.vv=Math.min(5,S.vv+2*dt);const v=S.vv*dt;S.T.x+=sinh*v;S.T.z-=cosh*v;spinWheels(v);S.tdist+=v;
+      if(!S.cleared){noseGear(_N);if(Math.hypot(S.T.x-_N.x,S.T.z-_N.z)>46)cleared();}
+      if(S.tdist>70){if(!S.cleared)cleared();tug.visible=false;S.st='none';setTag(false,'');return;}}
+    tugApply();
+  }
+  function cleared(){
+    S.cleared=true;
+    ATC.say(0.2,'CREW',ATC.P.cs,'Cockpit, ground. Disconnected, tug is clear. You are clear to taxi, good day.',1);
+    ATC.reqTaxi(2.4);
+  }
+
+  /* ---------- pushing the aircraft along the route (replaces physStep while st==='push') ---------- */
+  function step(dt){
+    const P=PL,R=S.route;
+    let k=S.kk;while(k<R.n-2&&R.S[k+1]<S.s)k++;S.kk=k;
+    const rem=R.len-S.s;
+    let vt=Math.min(VMAX,Math.sqrt(2*0.9*Math.max(0,rem)));
+    S.blocked=false;
+    if(P.parkBrake)vt=0;
+    else{                                                      // another aircraft on the ground behind us (in the direction of travel)
+      const mx=-Math.sin(S.hd),mz=Math.cos(S.hd);
+      for(const b of AI.list){
+        if(b.h>3||b.phase==='final'||b.phase==='ga'||b.phase==='climb')continue;
+        const dxb=b.x-P.pos.x,dzb=b.z-P.pos.z,ahd=dxb*mx+dzb*mz,sd=Math.abs(dxb*mz-dzb*mx);
+        if(ahd>0&&ahd<(b.phase==='park'?60:90)&&sd<38){vt=0;S.blocked=true;break;}
+      }
+    }
+    S.v=clamp(S.v+clamp(vt-S.v,-1.8*dt,0.8*dt),0,6);if(vt===0&&S.v<0.02)S.v=0;
+    S.s=Math.min(R.len,S.s+S.v*dt);
+    const f=clamp((S.s-R.S[k])/Math.max(0.01,R.S[k+1]-R.S[k]),0,1);
+    const gx=lerp(R.P[k][0],R.P[k+1][0],f),gz=lerp(R.P[k][1],R.P[k+1][1],f);
+    const th=lerp(R.HD[k],R.HD[k+1]+Math.round((R.HD[k]-R.HD[k+1])/(Math.PI*2))*Math.PI*2,f)+Math.PI,hd0=S.hd;
+    let dh=th-S.hd;dh=wrap(dh);S.hd+=dh*(1-Math.exp(-dt*3));
+    S.yaw=lerp(S.yaw,(S.hd-hd0)/Math.max(dt,1e-4),1-Math.exp(-dt*4));
+    const sn=Math.sin(S.hd),cs=Math.cos(S.hd);
+    P.pos.set(gx+sn*AC.mainZ,WORLD.PAV-AC.gearY,gz-cs*AC.mainZ);
+    P.quat.setFromAxisAngle(Y,-S.hd);
+    P.vel.set(-sn*S.v,0,cs*S.v);P.p=P.q=P.r=0;P.thr=0;P.steer=0;P.alpha=P.beta=P.bank=P.pitch=0;P.nz=1;P.thrust=0;P.V=0;P.vs=0;P.agl=0;
+    P.gs=S.v*MS2KT;P.heading=((S.hd/DEG)%360+360)%360;P.onGround=true;P.wasGround=true;P.airTime=0;P.rev=0;
+    if(S.s>=R.len-0.05&&S.v<0.03)finish();
+  }
+  function finish(){
+    const P=PL;S.hd=wrap(S.hd);
+    P.vel.set(0,0,0);P.gs=0;P.parkBrake=true;S.v=0;
+    S.st='disc';S.tph='wait';S.tt=0;S.cleared=false;
+    ATC.say(0.3,'CREW',ATC.P.cs,'Cockpit, ground. Pushback complete, parking brake set. Disconnecting the tug.',1);
+  }
+
+  /* ---------- radio requests ---------- */
+  function request(){
+    if(S.st!=='gate')return;
+    ATC.you(0,'Dubai Ground, '+ATC.dn(ATC.P.cs)+', '+gateName().toLowerCase()+', request pushback.');
+    ATC.reply(1.6,'GND','pushback approved, face south. The tug is on its way.');
+    ATC.readback(3.4,'Pushback approved, facing south');
+    S.st='arrive';S.ta=0;S.cancelled=false;
+  }
+  function cancel(){
+    if(S.st!=='arrive'&&S.st!=='ready')return;
+    ATC.you(0,'Dubai Ground, '+ATC.dn(ATC.P.cs)+', cancel pushback, remaining at the stand.');
+    ATC.reply(1.6,'GND','roger, cancel pushback.');
+    S.st='retreat';
+  }
+  function togglePause(){
+    if(S.st!=='push')return;
+    PL.parkBrake=!PL.parkBrake;showMsg(PL.parkBrake?'PUSHBACK PAUSED · BRAKES SET':'PUSHBACK RESUMED',1400);
+  }
+  function menu(){
+    if(S.st==='none')return null;
+    if(S.st==='gate')return[['Request pushback',request,'GROUND']];
+    if(S.st==='arrive'||S.st==='ready')return[['Cancel pushback',cancel,'GROUND']];
+    if(S.st==='push')return[[PL.parkBrake?'Resume pushback (release brakes)':'Pause pushback (set brakes)',togglePause,'CREW']];
+    return[];
+  }
+
+  /* ---------- per-frame (not physics): state machine, tug, HUD tag ---------- */
+  function frame(dt,active){
+    const show=active&&S.st!=='none'&&!(typeof MAPX!=='undefined'&&MAPX.open)&&!PL.crashed;
+    if(!active||S.st==='none'){setTag(false,'');return;}
+    const P=PL;S.t+=dt;
+    const hold=why=>{if(!P.parkBrake){P.parkBrake=true;if(S.t-S.msgT>3){S.msgT=S.t;showMsg(why,2200);}}};
+    const st=S.st;
+    if(st==='gate'||st==='arrive'||st==='retreat')hold('CHOCKS IN · PRESS Q AND REQUEST PUSHBACK');
+    else if(st==='disc'&&!S.cleared)hold('HOLD · TUG STILL CLEARING');
+    if(st==='arrive'){
+      S.ta=Math.min(1,S.ta+dt/7);tugBez(S.ta);spinWheels(dt*2.2);
+      if(S.ta>=1){S.st='ready';ATC.say(0.4,'CREW',ATC.P.cs,'Cockpit, ground. Tug is connected, bar pinned. Release the parking brake when you are ready.',1);}
+    }else if(st==='retreat'){
+      S.ta=Math.max(0,S.ta-dt/6);tugBez(S.ta);spinWheels(-dt*2.2);
+      if(S.ta<=0)S.st='gate';
+    }else if(st==='ready'){
+      tugChain();
+      if(!P.parkBrake){S.st='push';S.v=0;ATC.say(0.2,'CREW',ATC.P.cs,'Brakes released, pushing back.',1);}
+    }else if(st==='push'){
+      tugChain();
+    }else if(st==='disc'){
+      tugDrive(dt);
+    }
+    if(bcn)bcn.visible=((S.t*2)%1)<0.5;
+    let html='';
+    switch(S.st){
+      case'gate':html='AT '+gateName()+' · PARKING BRAKE SET · <b>Q</b> → REQUEST PUSHBACK';break;
+      case'arrive':html='TUG ARRIVING…';break;
+      case'retreat':html='TUG LEAVING…';break;
+      case'ready':html='TUG CONNECTED · RELEASE THE PARKING BRAKE (<b>B</b>) TO PUSH BACK';break;
+      case'push':html=P.parkBrake?'PUSHBACK PAUSED · BRAKES SET · <b>B</b> TO RESUME':S.blocked?'PUSHBACK HELD · AIRCRAFT BEHIND YOU':
+        'PUSHING BACK · '+(S.v*MS2KT).toFixed(1)+' KT · '+Math.round(100*S.s/Math.max(1,S.route.len))+'% · <b>B</b> = PAUSE';break;
+      case'disc':html=S.cleared?'':'PUSHBACK COMPLETE · TUG DISCONNECTING · HOLD';break;
+    }
+    setTag(show&&html!=='',html);
+  }
+  return{S,reserved,get st(){return S.st;},get k(){return S.k;},place,clear,step,frame,menu,request,cancel,togglePause,gateName,get tug(){return tug;}};
+})();
+
 /* ============ 12. FLIGHT MODEL ============ */
 const V3=THREE.Vector3,Q4=THREE.Quaternion;
 const FLAP_DEG=[0,1,5,15,20,25,30],FLAP_LBL=['UP','1','5','15','20','25','30'];
@@ -2413,13 +2944,14 @@ const PL={pos:new V3(),vel:new V3(),quat:new Q4(),p:0,q:0,r:0,thr:0,n1:0.22,flap
 const APP={TD:1700,DIST:5000,GS:3};     // approach start: 5 km from the touchdown zone on a 3 degree glideslope (runway 36, heading north)
 function vrefNow(){const cl0=0.2+1.0,aS=0.27-0.07,cm=cl0+5.2*aS;return Math.sqrt(2*AC.mass*G/(1.225*AC.S*cm))*1.27;}
 function resetPlane(mode){
-  const P=PL;mode=mode||P.startMode||'runway';P.startMode=mode;
+  const P=PL;mode=mode||P.startMode||'runway';P.startMode=mode;PB.clear();
   P.vel.set(0,0,0);P.quat.set(0,0,0,1);
   P.p=P.q=P.r=0;P.thr=0;P.n1=0.22;P.flapIdx=3;P.flap=FLAP_DEG[3]/30;P.gear=1;P.gearCmd=1;P.brake=0;P.parkBrake=false;P.spoil=0;P.rev=0;
   P.elev=P.ail=P.rud=P.steer=0;P.onGround=true;P.wasGround=true;P.landed=false;P.airTime=0;P.crashed=false;P.crashReason='';
   P.touchSink=0;P.evt=null;P.stall=false;P.fence=0;P.sinceFence=0;P.assist=P.assist;
   const rx=P.startRwy?R2X:0;
   P.pos.set(rx,WORLD.PAV-AC.gearY,1900);
+  if(mode==='gate')PB.place();
   if(mode==='approach'){
     const g=APP.GS*DEG,v=vrefNow()+2;
     const qS=0.5*1.225*v*v*AC.S,CL=AC.mass*G*Math.cos(g)/qS,alpha=(CL-1.2)/5.2;
@@ -2616,6 +3148,7 @@ function setAircraft(id){
   if(!RIGS[id]){RIGS[id]=CUR.build();RIGS[id].group.traverse(o=>{if(o.isMesh)o.receiveShadow=true;});scene.add(RIGS[id].group);if(TOD)TOD.applyEnv(RIGS[id].group);}
   RIG=RIGS[id];RIG.group.visible=true;
   if(typeof collectRigMats==='function')collectRigMats();
+  ATC.setPlayer(id);
 }
 setAircraft('b777');
 {
@@ -2843,6 +3376,7 @@ function aiBuildDep(spot,xs){
 }
 function aiSpawn(side){
   const used=new Set(AI.list.filter(a=>a.spot>=0).map(a=>a.spot));
+  AI_SPOTS.forEach((s,i)=>{if(PB.reserved(s))used.add(i);});
   const free=[];AI_SPOTS.forEach((s,i)=>{if(s.side===side&&!used.has(i))free.push(i);});
   if(!free.length){                             // all stands on this side busy: send the oldest parked aircraft away
     const old=AI.list.find(a=>a.phase==='park'&&a.side===side);if(old)old.park=0;return;
@@ -2855,6 +3389,7 @@ function aiSpawn(side){
   const vr=AI_KIND[kind].vref;
   const a={rig,kind,spot,side,route,dep,phase:'final',x:side?R2X-AIP.xr:AIP.xr,z:AIP.spawnZ,h:(AIP.spawnZ-AIP.aimZ)*Math.tan(3*DEG),v:vr+10,vref:vr,dx0:(Math.random()<0.5?-1:1)*(120+Math.random()*160),
     pitch:0.04,hd:0,bank:0,s:0,gp:0,yaw:0,park:AIP.parkMin+Math.random()*(AIP.parkMax-AIP.parkMin),life:0,flare:false,age:0,ga:0,lampsOn:true};
+  a.cs=ATC.callsign(kind);
   AI.list.push(a);aiPose(a,0);
 }
 function aiClear(){for(const a of AI.list)scene.remove(a.rig.group);AI.list.length=0;AI.timer=AIP.first;}
@@ -3904,7 +4439,7 @@ const MAPX=(()=>{
     c.fillStyle='rgba(255,196,96,.97)';c.strokeStyle='rgba(0,0,0,.8)';c.lineWidth=1.5;c.textAlign='left';
     for(const a of AI.list){const px=X(a.x),pz=Z(a.z);if(px<-20||pz<-20||px>W+20||pz>W+20)continue;
       c.save();c.translate(px,pz);c.rotate(a.hd);c.beginPath();c.moveTo(0,-as);c.lineTo(as*0.7,as*0.8);c.lineTo(0,as*0.4);c.lineTo(-as*0.7,as*0.8);c.closePath();c.fill();c.stroke();c.restore();
-      if(k>0.04){c.font='600 '+Math.max(9,fs*0.8)+'px system-ui,sans-serif';c.fillStyle='#ffe2a8';c.strokeText(KN[a.kind]||'',px+as,pz+3);c.fillText(KN[a.kind]||'',px+as,pz+3);c.fillStyle='rgba(255,196,96,.97)';}}
+      if(k>0.04){c.font='600 '+Math.max(9,fs*0.8)+'px system-ui,sans-serif';c.fillStyle='#ffe2a8';const lb=a.cs?a.cs.tele+' '+a.cs.num+' \u00B7 '+(KN[a.kind]||''):(KN[a.kind]||'');c.strokeText(lb,px+as,pz+3);c.fillText(lb,px+as,pz+3);c.fillStyle='rgba(255,196,96,.97)';}}
     // you
     const ps=Math.max(9,W/46);c.save();c.translate(X(PL.pos.x),Z(PL.pos.z));c.rotate(PL.heading*DEG);
     c.fillStyle='#fff';c.strokeStyle='#000';c.lineWidth=2;c.beginPath();c.moveTo(0,-ps);c.lineTo(ps*0.72,ps*0.85);c.lineTo(0,ps*0.42);c.lineTo(-ps*0.72,ps*0.85);c.closePath();c.fill();c.stroke();c.restore();
@@ -4079,12 +4614,12 @@ function readInputs(){
 }
 const MENU={kind:'start',ac:'b777',start:'runway'};
 const MENU_BG_URL=null;        // hook: an image / data-URL (e.g. the Emirates A380 render) shown as the start-menu backdrop instead of the live 3D scene
-function updateAcTag(){const n=STATS.name();$('acTag').textContent=CUR.livery+' · '+CUR.maker+' '+CUR.name+(n?' · CAPT. '+n:'');}
+function updateAcTag(){const n=STATS.name();$('acTag').textContent=CUR.livery+' · '+CUR.maker+' '+CUR.name+(ATC.P.cs?' · '+ATC.P.cs.id:'')+(n?' · CAPT. '+n:'');}
 function doReset(mode){
   clearTimeout(crashTimer);$('crashOv').classList.add('off');
-  resetPlane(typeof mode==='string'?mode:undefined);charPlane(false);STATS.reset();CRASHFX.reset();MAPX.reset();for(const p of PART){p.life=0;p.s.visible=false;}
+  resetPlane(typeof mode==='string'?mode:undefined);charPlane(false);STATS.reset();CRASHFX.reset();MAPX.reset();ATC.reset();for(const p of PART){p.life=0;p.s.visible=false;}
   camPos.copy(PL.pos).add(_cv.set(0,9,45));CAMQ.copy(PL.quat);lastWarn='';ORB.init=false;updateAcTag();
-  showMsg(PL.startMode==='approach'?'FINAL APPROACH · RWY 36'+(PL.startRwy?'R':'L')+' · GEAR DOWN · FLAPS 30 · '+Math.round(vrefNow()*MS2KT)+' KT':'RESET TO RUNWAY 36'+(PL.startRwy?'R':'L'),2600);
+  showMsg(PL.startMode==='approach'?'FINAL APPROACH · RWY 36'+(PL.startRwy?'R':'L')+' · GEAR DOWN · FLAPS 30 · '+Math.round(vrefNow()*MS2KT)+' KT':PL.startMode==='gate'?'AT THE GATE · '+PB.gateName()+' · PRESS Q → REQUEST PUSHBACK':'RESET TO RUNWAY 36'+(PL.startRwy?'R':'L'),PL.startMode==='gate'?4200:2600);
 }
 function showCrash(reason){
   charPlane(true);sfxThud(1);STATS.crash();
@@ -4120,7 +4655,7 @@ function syncMenu(){
   document.querySelectorAll('#modes .mode').forEach(b=>b.classList.toggle('on',b.dataset.mode===MENU.start));
   document.querySelectorAll('#rwy .mode').forEach(b=>b.classList.toggle('on',+b.dataset.rw===(MENU.rw||0)));
   const pause=MENU.kind==='pause',a=ACFT[MENU.ac];
-  $('goBtn').textContent=pause?'RESTART · '+a.name+' · '+(MENU.start==='approach'?'APPROACH':'RUNWAY'):'TAKE THE CONTROLS';
+  $('goBtn').textContent=pause?'RESTART · '+a.name+' · '+(MENU.start==='approach'?'APPROACH':MENU.start==='gate'?'GATE':'RUNWAY'):'TAKE THE CONTROLS';
 }
 function pickAircraft(id){
   MENU.ac=id;
@@ -4169,7 +4704,7 @@ function startGame(){
   if(MENU.ac!==CUR.id){setAircraft(MENU.ac);ORB.dist=CUR.orbit.dist;}
   started=true;QSYS.perf.hold=performance.now()+3000;if(!TOD.warmed)setTimeout(()=>TOD.warm(),1500);aiClear();hideMenu();camera.clearViewOffset();E.hud.classList.remove('off');
   if(AUD.ctx){try{AUD.ctx.resume();}catch(e){}}else initAudio();setCamMode(0);PL.startRwy=MENU.rw||0;doReset(MENU.start);
-  setTimeout(()=>showMsg(MENU.start==='approach'?'FINAL APPROACH · 3° GLIDESLOPE · hold '+Math.round(vrefNow()*MS2KT)+' kt · flare at 50 ft':'W = throttle up  ·  hold SPACE for brakes  ·  rotate at ~145 kt',4600),2700);
+  setTimeout(()=>showMsg(MENU.start==='approach'?'FINAL APPROACH · 3° GLIDESLOPE · hold '+Math.round(vrefNow()*MS2KT)+' kt · flare at 50 ft':MENU.start==='gate'?'Q = radio  ·  request pushback, then release the parking brake (B) when the tug is connected':'W = throttle up  ·  hold SPACE for brakes  ·  rotate at ~145 kt',4600),2700);
 }
 function camNote(m){
   setCamMode(m);
@@ -4182,7 +4717,7 @@ window.addEventListener('keydown',e=>{
   const kinds=Object.keys(ACFT);
   if(!started||paused){
     if(c==='ArrowLeft'||c==='ArrowRight'){const i=kinds.indexOf(MENU.ac);pickAircraft(kinds[(i+(c==='ArrowRight'?1:kinds.length-1))%kinds.length]);return;}
-    if(c==='ArrowUp'||c==='ArrowDown'){pickMode(MENU.start==='runway'?'approach':'runway');return;}
+    if(c==='ArrowUp'||c==='ArrowDown'){pickMode(({runway:'gate',gate:'approach',approach:'runway'})[MENU.start]||'runway');return;}
     if(c==='Enter'||(c==='Space'&&!started)){started?applySelection():startGame();return;}
     if(!started)return;
   }
@@ -4190,7 +4725,9 @@ window.addEventListener('keydown',e=>{
   if(e.repeat)return;
   const P=PL;
   if(paused&&c!=='KeyP'&&c!=='Escape'&&c!=='KeyR')return;
+  if(ATC.menuOpen&&/^(Digit|Numpad)[1-9]$/.test(c)){ATC.choose(+c.slice(-1));return;}
   switch(c){
+    case'KeyQ':ATC.toggleMenu();break;
     case'KeyG':
       if(P.crashed)break;
       if(P.onGround&&P.gearCmd===1){showMsg('GEAR LOCKED \u2014 WEIGHT ON WHEELS',1600);break;}
@@ -4211,7 +4748,7 @@ window.addEventListener('keydown',e=>{
     case'KeyZ':P.thr=1;break;
     case'KeyX':P.thr=0;break;
     case'KeyR':if(paused){paused=false;hideMenu();if(AUD.ctx){try{AUD.ctx.resume();}catch(e){}}}doReset();break;
-    case'KeyP':case'Escape':if(MAPX.open){MAPX.toggle(false);break;}if(paused&&PL.crashed)break;setPaused(!paused);break;
+    case'KeyP':case'Escape':if(MAPX.open){MAPX.toggle(false);break;}if(ATC.menuOpen){ATC.closeMenu();break;}if(paused&&PL.crashed)break;setPaused(!paused);break;
     case'KeyH':E.hint.style.display=E.hint.style.display==='none'?'':'none';break;
     case'KeyN':AUD.muted=!AUD.muted;showMsg(AUD.muted?'SOUND OFF':'SOUND ON',1100);break;
     case'KeyT':{const n=TOD.target<0.5;TOD.set(n,false);showMsg(n?'NIGHT':'DAY',1400);break;}
@@ -4225,7 +4762,7 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden)setPaused(t
   let lx=0,ly=0,tdist=0;
   const el=document.getElementById('gl');
   const canOrb=()=>started&&!paused&&!MAPX.open&&((camMode>=3&&camMode!==2)||(camMode===1&&COCK&&COCK.ok&&!MOUSE.on));
-  window.addEventListener('pointerdown',e=>{if(!canOrb()||e.target.closest&&e.target.closest('button,#mapWrap,#bigMap'))return;ORB.drag=true;lx=e.clientX;ly=e.clientY;});
+  window.addEventListener('pointerdown',e=>{if(!canOrb()||e.target.closest&&e.target.closest('button,#mapWrap,#bigMap,#atcMenu'))return;ORB.drag=true;lx=e.clientX;ly=e.clientY;});
   window.addEventListener('pointermove',e=>{
     if(!ORB.drag)return;if(!canOrb()){ORB.drag=false;return;}
     if(camMode===1){COCK.yaw=clamp(COCK.yaw-(e.clientX-lx)*0.004,-1.9,1.9);COCK.pitch=clamp(COCK.pitch-(e.clientY-ly)*0.003,-0.95,0.7);COCK.setLook();}
@@ -4327,9 +4864,9 @@ function frame(){
       updateSystems(dt,INP);
     }
     acc+=dt;let n=0;
-    while(acc>=PHYS_DT&&n<12){physStep(PHYS_DT,simT);simT+=PHYS_DT;acc-=PHYS_DT;n++;}
+    while(acc>=PHYS_DT&&n<12){if(PB.st==='push')PB.step(PHYS_DT);else physStep(PHYS_DT,simT);simT+=PHYS_DT;acc-=PHYS_DT;n++;}
     if(n>=12)acc=0;
-    if(P.crashed)CRASHFX.step(dt);else checkCollisions();updateTelemetry(dt);
+    if(P.crashed)CRASHFX.step(dt);else if(PB.st==='none')checkCollisions();updateTelemetry(dt);
     if(P.evt){
       const ev=P.evt;P.evt=null;
       if(ev.type==='touch'&&ev.sink>0.08&&P.V>18)sfxTouchdown(ev.sink,P.V);
@@ -4345,7 +4882,7 @@ function frame(){
   TOD.update(dt);
   // aircraft animation
   const gsp=Math.hypot(P.vel.x,P.vel.z);spinV=P.onGround?gsp:Math.max(0,spinV-dt*8);
-  poseAircraft(RIG,{gear:1-P.gear,flap:P.flap,roll:P.ail,elev:P.elev,rud:P.rud,spoil:P.spoil,steer:P.steer/0.62,thr:Math.max(0,(P.n1-0.22)/0.78),speed:spinV},(started&&!paused)?dt:0,simT);
+  poseAircraft(RIG,{gear:1-P.gear,flap:P.flap,roll:P.ail,elev:P.elev,rud:P.rud,spoil:P.spoil,steer:PB.st==='push'?clamp(PB.S.yaw*6,-1,1):P.steer/0.62,thr:Math.max(0,(P.n1-0.22)/0.78),speed:PB.st==='push'?-PB.S.v:spinV},(started&&!paused)?dt:0,simT);
   if(started)updateCamera(dt,simT);else{RIG.group.position.copy(P.pos);RIG.group.quaternion.copy(P.quat);attractCamera(now);}
   // world follow-ups
   sky.position.copy(camera.position);
@@ -4356,6 +4893,7 @@ function frame(){
   if(!paused)updateParticles(dt);
   if(started){updateHUD(dt);updateAudio(dt);}
   QSYS.cullTick(camera);
+  ATC.frame(dt,started&&!paused,camera);PB.frame(dt,started&&!paused);
   renderer.render(scene,camera);
   if(camMode===1&&started&&COCK&&COCK.ok){try{COCK.draw(dt,simT,TOD);}catch(err){COCK.ok=false;renderer.autoClear=true;console.error('cockpit draw failed',err);document.getElementById('cockpit').style.display='block';}}
   fpsAcc+=dt;fpsN++;if(fpsAcc>0.5){E.fps.textContent=Math.round(fpsN/fpsAcc)+' FPS';fpsAcc=0;fpsN=0;dbgUpdate();}
